@@ -548,10 +548,13 @@ static void *__cdecl H_SaveName(MStr *out, int practice, int user)
     return G_StrFormat(out, "userdata/%s%d.sav", practice ? "prc" : "adv", user);
 }
 
+static void modes_save(char *board, const char *path);
+
 /* Board::SaveGame call in CleanupBoard: also write the survival flag next to the save */
 static int __thiscall H_SaveBoard(void *board, MStr *path)
 {
     int r = G_SaveBoard(board, path);
+    modes_save((char *)board, mstr_c(path));
     zlog("saved board, slot %d, survival %d", g_slot, *((unsigned char *)board + 0x15b));
     if (*(int *)((char *)board + 0x17c)) {
         char inf[MAX_PATH]; HANDLE h; DWORD n;
@@ -782,10 +785,21 @@ static void __thiscall H_BoardKeyDown(void *board, int key)
  *   6 skull    when it explodes a little frog runs out of the skull hole and eats the
  *              front of the chain
  *   7 frog     when it explodes every ball of its colour on the board explodes
+ *   8 bomb     countdown on the ball; clear it in time for bonus points, at 0 it turns into a
+ *              plain ball and its path runs faster for a few seconds
+ *   9 chameleon changes colour every few seconds
+ *  10 lock     ignores colour matches until it has been hit LockHits times
+ *  11 time     up arrow, only on Timeless boards: +TimeBonus seconds when it explodes
  * Tuning: zdballs.ini in the game folder (section [Balls]). */
 #define PW_RAINBOW 5
 #define PW_SKULL   6
 #define PW_FROG    7
+#define PW_BOMB    8
+#define PW_CHAM    9
+#define PW_LOCK    10
+#define PW_TIME    11     /* Timeless only: +TimeBonus seconds on the clock when it explodes */
+#define PW_LAST    PW_TIME
+#define NKIND      (PW_LAST - PW_RAINBOW + 1)
 
 #define G_Rand          ((int (__cdecl *)(void))0x4298d0)
 #define G_BallNext      ((char *(__thiscall *)(void *, int))0x4054c0)
@@ -808,10 +822,15 @@ static void __thiscall H_BoardKeyDown(void *board, int key)
 
 static struct {
     int loaded, enabled;
-    int freq[3];          /* rainbow, skull, frog: mean frames between spawns per curve (0 = off) */
+    int freq[NKIND];      /* per kind (rainbow..lock): mean frames between spawns per curve (0 = off) */
+    int minStage[NKIND];  /* first stage ("Level N-x") the kind shows up on */
     int maxPer;           /* max balls of one kind on a curve at once */
     int frogPts, skullEat, skullPts;
+    int bombTime, bombSpeed, bombSpeedTime, bombPts;   /* frames, %, frames, points */
+    int chamTime;         /* frames between colour changes */
+    int lockHits;
     int tlSeconds;
+    int timeBonus;        /* frames added by a time ball */
 } cfg;
 
 static void load_cfg(void)
@@ -822,20 +841,46 @@ static void load_cfg(void)
     cfg.freq[0]  = GetPrivateProfileIntA("Balls", "RainbowFreq", 1500, f);
     cfg.freq[1]  = GetPrivateProfileIntA("Balls", "SkullFreq", 2500, f);
     cfg.freq[2]  = GetPrivateProfileIntA("Balls", "FrogFreq", 2000, f);
+    cfg.freq[3]  = GetPrivateProfileIntA("Balls", "BombFreq", 3000, f);
+    cfg.freq[4]  = GetPrivateProfileIntA("Balls", "ChameleonFreq", 2000, f);
+    cfg.freq[5]  = GetPrivateProfileIntA("Balls", "LockFreq", 2000, f);
+    cfg.freq[6]  = GetPrivateProfileIntA("Balls", "TimeFreq", 1000, f);
+    cfg.timeBonus = GetPrivateProfileIntA("Balls", "TimeBonus", 2, f) * 100;
+    cfg.minStage[0] = GetPrivateProfileIntA("Balls", "RainbowFromStage", 5, f);
+    cfg.minStage[1] = GetPrivateProfileIntA("Balls", "SkullFromStage", 7, f);
+    cfg.minStage[2] = GetPrivateProfileIntA("Balls", "FrogFromStage", 5, f);
+    cfg.minStage[3] = GetPrivateProfileIntA("Balls", "BombFromStage", 9, f);
+    cfg.minStage[4] = GetPrivateProfileIntA("Balls", "ChameleonFromStage", 7, f);
+    cfg.minStage[5] = GetPrivateProfileIntA("Balls", "LockFromStage", 9, f);
     cfg.maxPer   = GetPrivateProfileIntA("Balls", "MaxPerCurve", 1, f);
     cfg.frogPts  = GetPrivateProfileIntA("Balls", "FrogPoints", 10, f);
     cfg.skullEat = GetPrivateProfileIntA("Balls", "SkullEat", 10, f);
     cfg.skullPts = GetPrivateProfileIntA("Balls", "SkullPoints", 10, f);
+    cfg.bombTime = GetPrivateProfileIntA("Balls", "BombTime", 10, f) * 100;
+    cfg.bombSpeed = GetPrivateProfileIntA("Balls", "BombSpeed", 200, f);
+    cfg.bombSpeedTime = GetPrivateProfileIntA("Balls", "BombSpeedTime", 5, f) * 100;
+    cfg.bombPts  = GetPrivateProfileIntA("Balls", "BombPoints", 50, f);
+    cfg.chamTime = GetPrivateProfileIntA("Balls", "ChameleonTime", 3, f) * 100;
+    cfg.lockHits = GetPrivateProfileIntA("Balls", "LockHits", 2, f);
+    if (cfg.bombTime < 100) cfg.bombTime = 100;
+    if (cfg.bombSpeed < 100) cfg.bombSpeed = 100;
+    if (cfg.bombSpeed > 500) cfg.bombSpeed = 500;
+    if (cfg.chamTime < 50) cfg.chamTime = 50;
+    if (cfg.lockHits < 1) cfg.lockHits = 1;
+    if (cfg.lockHits > 9) cfg.lockHits = 9;
     cfg.tlSeconds = GetPrivateProfileIntA("Timeless", "Seconds", 120, f);
     if (cfg.tlSeconds < 1) cfg.tlSeconds = 1;
     zlog("balls: enabled %d, rainbow freq %d", cfg.enabled, cfg.freq[0]);
+    zlog("balls: bomb from stage %d, chameleon from stage %d", cfg.minStage[3], cfg.minStage[4]);
 }
 
-static void *g_img[4];    /* rainbow, skull icon, frog icon, mini frog */
+#define NIMG 9
+static void *g_img[NIMG];  /* rainbow, skull icon, frog icon, mini frog, bomb, chameleon, lock, lock (last hit), time */
 static void *img(int i)
 {
-    static const char *names[4] = { "images/zdx_rainbow", "images/zdx_skull", "images/zdx_frog", "images/zdx_minifrog" };
-    static int tried[4];
+    static const char *names[NIMG] = { "images/zdx_rainbow", "images/zdx_skull", "images/zdx_frog", "images/zdx_minifrog",
+                                       "images/zdx_bomb", "images/zdx_chameleon", "images/zdx_lock", "images/zdx_lock1", "images/zdx_time" };
+    static int tried[NIMG];
     if (!g_img[i] && !tried[i]) {
         MStr p; mstr(&p, names[i]);
         tried[i] = 1;
@@ -878,6 +923,8 @@ static float *wp_at(char *curve, int i)
     return (float *)(B_P(B_P(curve, 0xc), 8) + 36 * i);
 }
 
+static void modes_count_explode(char *curve, char *ball);
+
 /* same steps the bomb power uses for every ball it hits */
 static int explode(char *curve, char *ball)
 {
@@ -885,6 +932,7 @@ static int explode(char *curve, char *ball)
     if (B_I(ball, 0x34)) return 0;
     B_I(ball, 0x48) = B_I(board, 0x240);
     B_I(ball, 0x44) = B_I(board, 0x23c);
+    modes_count_explode(curve, ball);
     G_CurveExplode(curve, ball);
     return 1;
 }
@@ -893,12 +941,51 @@ static int explode(char *curve, char *ball)
 typedef struct Pop { int t; float x, y; char s[16]; } Pop;
 #define NPOP 12
 static Pop g_pop[NPOP];
-static void add_pop(float x, float y, int pts)
+static void add_text(float x, float y, const char *s)
 {
     int i, best = 0;
     for (i = 0; i < NPOP; i++) if (g_pop[i].t <= 0) { best = i; break; } else if (g_pop[i].t < g_pop[best].t) best = i;
     g_pop[best].t = 110; g_pop[best].x = x; g_pop[best].y = y;
-    wsprintfA(g_pop[best].s, "+%d", pts);
+    scpy(g_pop[best].s, s, sizeof g_pop[best].s);
+}
+static void add_pop(float x, float y, int pts)
+{
+    char s[16];
+    wsprintfA(s, "+%d", pts);
+    add_text(x, y, s);
+}
+
+/* ---- per-ball state of the bomb / chameleon / lock balls, kept here (not in the save):
+ * a loaded save starts them fresh */
+typedef struct Xb { char *ball; int kind, val, seen; } Xb;
+#define NXB 64
+static Xb g_xb[NXB];
+static Xb *xb_get(char *ball, int kind, int init)
+{
+    int i, fr = -1;
+    for (i = 0; i < NXB; i++) {
+        if (g_xb[i].ball == ball && g_xb[i].kind == kind) return &g_xb[i];
+        if (!g_xb[i].ball && fr < 0) fr = i;
+    }
+    if (fr < 0) return 0;
+    g_xb[fr].ball = ball; g_xb[fr].kind = kind; g_xb[fr].val = init; g_xb[fr].seen = 1;
+    return &g_xb[fr];
+}
+static Xb *xb_find(char *ball, int kind)
+{
+    int i;
+    for (i = 0; i < NXB; i++) if (g_xb[i].ball == ball && g_xb[i].kind == kind) return &g_xb[i];
+    return 0;
+}
+static int is_locked(char *b) { return B_I(b, 0x60) == PW_LOCK; }
+
+/* speed-up after a bomb went off, per curve index */
+static int g_boost[8];
+
+static int cur_stage(char *board)
+{
+    char *l = board_level(board);
+    return l ? B_I(l, 0xa4) + 1 : 0;
 }
 
 /* ---- the little frog from the skull hole */
@@ -909,7 +996,7 @@ typedef struct Mini { int on; char *curve; float pos; int eaten, cool, state, t,
 #define MINI_EAT_EVERY 9
 static Mini g_mini[NMINI];
 static char *g_bboard;
-static int g_lastSpawn[8][3];
+static int g_lastSpawn[8][NKIND];
 static int g_depth;
 
 static void mini_spawn(char *curve)
@@ -972,33 +1059,121 @@ static void mini_update(Mini *m, char *board)
     if (dx * dx + dy * dy > 0.5f) m->ang = atan2f(-dx, -dy);   /* sprite faces up; game rotates counter-clockwise */
 }
 
+static int count_run(char *b, int color, char **outNext, char **outPrev);
+
+/* colours in play on the board (bit mask) */
+static unsigned board_colors(char *board)
+{
+    unsigned m = 0;
+    int i;
+    for (i = 0; i < ncurves(board); i++) {
+        char *c = curve_at(board, i);
+        if (!c) continue;
+        FOR_BALLS(c, b) if (!B_I(b, 0x34) && B_I(b, 8) >= 0 && B_I(b, 8) < 32) m |= 1u << B_I(b, 8);
+    }
+    return m;
+}
+static int popcount(unsigned m) { int n = 0; while (m) { n += m & 1; m >>= 1; } return n; }
+
+/* a plain ball the new special may land on; the harder kinds stay off the last 30% of the path */
+static int can_host(char *c, char *b, int kind)
+{
+    if (B_I(b, 0x60) != 4 || B_I(b, 0x64) != 4 || B_I(b, 0x34) || B_F(b, 0xc) <= 0) return 0;
+    if (kind >= PW_BOMB && B_F(b, 0xc) > wp_count(c) * 0.7f) return 0;
+    return 1;
+}
+
+static int mode_of(char *board);
+static int timeless_on(char *board);
+#define MODE_QUIZ 1
+#define MODE_COND 2
+
 static void spawn_specials(char *board)
 {
-    int frame = B_I(board, 0xc4), ci, k;
+    int frame = B_I(board, 0xc4), ci, k, stage = cur_stage(board);
+    int ncol = popcount(board_colors(board)), mode = mode_of(board);
+    if (mode == MODE_QUIZ) return;                       /* Quiz: no special balls at all */
     for (ci = 0; ci < ncurves(board) && ci < 8; ci++) {
         char *c = curve_at(board, ci);
-        int have[3] = { 0, 0, 0 }, n = 0;
+        int have[NKIND], n = 0;
         if (!c || B_I(c, 0x34) < 8) continue;
+        memset(have, 0, sizeof have);
         FOR_BALLS(c, b) {
             int t = B_I(b, 0x60);
-            if (t >= PW_RAINBOW && t <= PW_FROG) have[t - PW_RAINBOW]++;
+            if (t >= PW_RAINBOW && t <= PW_LAST) have[t - PW_RAINBOW]++;
         }
-        for (k = 0; k < 3; k++) {
-            int f = cfg.freq[k];
-            if (f <= 0 || have[k] >= cfg.maxPer) continue;
+        for (k = 0; k < NKIND; k++) {
+            int f = cfg.freq[k], kind = PW_RAINBOW + k;
+            if (f <= 0 || have[k] >= cfg.maxPer || stage < cfg.minStage[k]) continue;
+            if (kind == PW_SKULL && mode == MODE_COND) continue; /* Condition: no skull balls */
+            if (kind == PW_TIME && !timeless_on(board)) continue; /* time balls: Timeless only */
+            if (kind >= PW_BOMB && ncol < 2) continue;        /* bonus levels: one colour only */
             if (frame < g_lastSpawn[ci][k]) g_lastSpawn[ci][k] = frame;
             if (frame - g_lastSpawn[ci][k] <= f || G_Rand() % f) continue;
             n = 0;
-            FOR_BALLS(c, b) if (B_I(b, 0x60) == 4 && B_I(b, 0x64) == 4 && !B_I(b, 0x34) && B_F(b, 0xc) > 0) n++;
+            FOR_BALLS(c, b) if (can_host(c, b, kind)) n++;
             if (!n) continue;
             n = G_Rand() % n;
-            FOR_BALLS(c, b) if (B_I(b, 0x60) == 4 && B_I(b, 0x64) == 4 && !B_I(b, 0x34) && B_F(b, 0xc) > 0 && n-- == 0) {
-                G_BallSetPower(b, PW_RAINBOW + k, 0);
+            FOR_BALLS(c, b) if (can_host(c, b, kind) && n-- == 0) {
+                G_BallSetPower(b, kind, 0);
+                if (kind >= PW_BOMB) zlog("balls: kind %d on stage %d", kind, stage);
                 break;
             }
             g_lastSpawn[ci][k] = frame;
         }
     }
+}
+
+/* the chameleon takes a colour on the board that doesn't make a run of 3 with its neighbours */
+static void cham_recolor(char *board, char *b)
+{
+    unsigned m = board_colors(board) & ~(1u << B_I(b, 8)), ok = 0;
+    int col, n, old = B_I(b, 8);
+    for (col = 0; col < 32; col++) {
+        if (!(m & (1u << col))) continue;
+        B_I(b, 8) = col;
+        if (count_run(b, col, 0, 0) < 3) ok |= 1u << col;
+    }
+    B_I(b, 8) = old;
+    if (!ok) ok = m;
+    if (!ok) return;
+    n = G_Rand() % popcount(ok);
+    for (col = 0; col < 32; col++) if ((ok & (1u << col)) && n-- == 0) { B_I(b, 8) = col; return; }
+}
+
+static void specials_tick(char *board)
+{
+    int i, ci;
+    for (i = 0; i < NXB; i++) g_xb[i].seen = 0;
+    for (ci = 0; ci < ncurves(board) && ci < 8; ci++) {
+        char *c = curve_at(board, ci);
+        if (!c) continue;
+        FOR_BALLS(c, b) {
+            int t = B_I(b, 0x60);
+            Xb *x;
+            if (t < PW_BOMB || t > PW_LOCK) continue;
+            x = xb_get(b, t, t == PW_BOMB ? cfg.bombTime : t == PW_CHAM ? cfg.chamTime : cfg.lockHits);
+            if (!x) continue;
+            x->seen = 1;
+            if (B_I(b, 0x34)) continue;                      /* exploding */
+            if (t == PW_BOMB && --x->val <= 0) {
+                G_BallSetPower(b, 4, 0);
+                x->ball = 0;
+                if (cfg.bombSpeed > 100) {
+                    if (!g_boost[ci]) B_F(c, 0x64) *= cfg.bombSpeed / 100.0f;   /* kick in at once */
+                    g_boost[ci] = cfg.bombSpeedTime;
+                    add_text(B_F(b, 0x1c), B_F(b, 0x20) - 20, cfg.bombSpeed == 200 ? "SPEED x2!" : "SPEED UP!");
+                }
+                play(SOUND_EXPLODE);
+                zlog("balls: bomb went off, path %d speeds up", ci, 0);
+            } else if (t == PW_CHAM && --x->val <= 0) {
+                cham_recolor(board, b);
+                x->val = cfg.chamTime;
+            }
+        }
+    }
+    for (i = 0; i < NXB; i++) if (g_xb[i].ball && !g_xb[i].seen) g_xb[i].ball = 0;
+    for (ci = 0; ci < 8; ci++) if (g_boost[ci] > 0) g_boost[ci]--;
 }
 
 
@@ -1041,21 +1216,23 @@ static void timeless_set(int on)
 }
 static void timeless_resume(int frames) { g_tm = frames; g_tmKeep = frames > 0; }
 static int timeless_left(void) { return g_tm; }
-static int timeless_active(char *board)
+static int timeless_active(char *board)          /* the Gauntlet mode */
 {
     return g_timeless && *(unsigned char *)(APP + 0x664) && !board[0x15b];
 }
+static int adv_timeless(char *board);            /* adventure level in [Modes] Timeless: seconds, or 0 */
+static int timeless_on(char *board) { return timeless_active(board) || adv_timeless(board) > 0; }
 
 static void timeless_update(char *board)
 {
     char *lvl;
-    int active = timeless_active(board), i, balls = 0;
+    int adv = timeless_active(board) ? 0 : adv_timeless(board), active = timeless_active(board) || adv > 0, i, balls = 0;
     g_hudOn = active;
     if (!active) { g_tmPlaying = 0; return; }
     if (B_I(board, 0xc8) != 1) { g_tmPlaying = 0; return; }   /* not in play */
     lvl = board_level(board);
     if (!g_tmPlaying || board != g_tmBoard || lvl != g_tmLevel) {
-        if (g_tmKeep) g_tmKeep = 0; else g_tm = cfg.tlSeconds * 100;
+        if (g_tmKeep) g_tmKeep = 0; else g_tm = (adv ? adv : cfg.tlSeconds) * 100;
         g_tmPlaying = 1; g_tmBoard = board; g_tmLevel = lvl;
     }
     if (!B_I(board, 0xcc) && g_tm > 0) g_tm--;
@@ -1192,6 +1369,9 @@ static void __thiscall H_ScrButton(char *listener, int id)
     G_ScrButton(listener, id);
 }
 
+static void modes_update(char *board);
+static void help_update(char *board);
+
 static void balls_update(char *board)
 {
     int i;
@@ -1199,16 +1379,83 @@ static void balls_update(char *board)
     if (board != g_bboard) {
         g_bboard = board;
         memset(g_mini, 0, sizeof g_mini); memset(g_pop, 0, sizeof g_pop); memset(g_lastSpawn, 0, sizeof g_lastSpawn);
+        memset(g_xb, 0, sizeof g_xb); memset(g_boost, 0, sizeof g_boost);
     }
     timeless_update(board);
+    {
+        char *lvl = board_level(board);
+        static char *lastLvl;
+        if (lvl != lastLvl) { lastLvl = lvl; if (lvl) zlog("balls: level stage %d, level %d", B_I(lvl, 0xa4) + 1, B_I(lvl, 0xa8) + 1); }
+    }
     if (B_I(board, 0xcc)) return;          /* paused */
+    help_update(board);
     for (i = 0; i < NPOP; i++) if (g_pop[i].t > 0) { g_pop[i].t--; g_pop[i].y -= 0.35f; }
     if (B_I(board, 0xc8) != 1) {           /* life lost / level over: the little frogs go home */
         memset(g_mini, 0, sizeof g_mini);
+        memset(g_boost, 0, sizeof g_boost);
         return;
     }
     for (i = 0; i < NMINI; i++) if (g_mini[i].on) mini_update(&g_mini[i], board);
+    specials_tick(board);
     if (cfg.enabled) spawn_specials(board);
+    modes_update(board);
+}
+
+/* CurveMgr's "move the chain forward" step (0x414a90): while a bomb's speed-up runs on this
+ * path, its target speed and max speed are raised for the call */
+#define G_CurveAdvance ((Fn_v)0x414a90)
+static int quiz_speed(char *curve, float *v);
+static void __thiscall H_CurveAdvance(char *curve)
+{
+    char *board = B_P(curve, 8), *set = B_P(curve, 0x14);
+    int i;
+    float qv;
+    if (set && quiz_speed(curve, &qv)) {                /* Quiz: roll to the stop point, then hold */
+        float sp = B_F(set, 0x20), mx = B_F(set, 0x60);
+        B_F(set, 0x20) = qv; B_F(set, 0x60) = qv; B_F(curve, 0x64) = qv;
+        G_CurveAdvance(curve);
+        B_F(set, 0x20) = sp; B_F(set, 0x60) = mx;
+        return;
+    }
+    for (i = 0; set && board == g_bboard && i < ncurves(board) && i < 8; i++) {
+        if (curve_at(board, i) == curve && g_boost[i] > 0) {
+            float sp = B_F(set, 0x20), mx = B_F(set, 0x60), k = cfg.bombSpeed / 100.0f;
+            B_F(set, 0x20) = sp * k; B_F(set, 0x60) = mx * k;
+            G_CurveAdvance(curve);
+            B_F(set, 0x20) = sp; B_F(set, 0x60) = mx;
+            return;
+        }
+    }
+    G_CurveAdvance(curve);
+}
+
+/* a shot ball just landed in the chain (call at 0x41ba05): every locked ball touching it takes a
+ * hit, then the game checks for a match as usual (so the last hit can already make a match) */
+#define G_CheckSet ((int (__thiscall *)(void *, void *))0x41b0f0)
+static void lock_hit(char *n, char *ball)
+{
+    float d;
+    Xb *x;
+    if (!n || !is_locked(n) || B_I(n, 0x34)) return;
+    d = B_F(n, 0xc) - B_F(ball, 0xc);
+    if (d < 0) d = -d;
+    if (d > 40) return;                                  /* not touching: across a gap */
+    x = xb_get(n, PW_LOCK, cfg.lockHits);
+    if (!x) return;
+    if (--x->val <= 0) {
+        G_BallSetPower(n, 4, 0);
+        x->ball = 0;
+        play(SOUND_JEWEL_APPEAR);
+        zlog("balls: lock opened", 0, 0);
+    } else play(SOUND_POP);
+}
+static int __thiscall H_CheckSetShot(void *curve, char *ball)
+{
+    if (ball && !B_I(ball, 0x34)) {
+        lock_hit(G_BallNext(ball, 0), ball);
+        lock_hit(G_BallPrev(ball, 0), ball);
+    }
+    return G_CheckSet(curve, ball) & 0xff;
 }
 
 /* Board::ActivatePower(ball), called when a ball with a power explodes */
@@ -1216,10 +1463,31 @@ static void __thiscall H_ActivatePower(void *board, char *ball)
 {
     int t = ball_power(ball);
     char *curve;
-    if (t < PW_RAINBOW || t > PW_FROG) { G_ActivatePower(board, ball); return; }
+    if (t < PW_RAINBOW || t > PW_LAST) { G_ActivatePower(board, ball); return; }
     if (g_depth > 4) return;
     curve = curve_of((char *)board, ball);
     if (t == PW_SKULL) { if (curve) mini_spawn(curve); return; }
+    if (t == PW_TIME) {
+        if (timeless_on((char *)board) && g_tm > 0) {
+            char s[16];
+            g_tm += cfg.timeBonus;
+            wsprintfA(s, "+%ds", cfg.timeBonus / 100);
+            add_text(B_F(ball, 0x1c), B_F(ball, 0x20) - 20, s);
+            play(SOUND_JEWEL_APPEAR);
+        }
+        return;
+    }
+    if (t == PW_BOMB) {                     /* cleared before the fuse ran out */
+        Xb *x = xb_find(ball, PW_BOMB);
+        if (x) x->ball = 0;
+        if (cfg.bombPts) {
+            G_IncScore(board, cfg.bombPts, 1);
+            add_pop(B_F(ball, 0x1c), B_F(ball, 0x20) - 20, cfg.bombPts);
+        }
+        play(SOUND_JEWEL_APPEAR);
+        return;
+    }
+    if (t != PW_FROG) return;
     if (t == PW_FROG) {
         int color = B_I(ball, 8), n = 0, i;
         g_depth++;
@@ -1239,14 +1507,19 @@ static void __thiscall H_ActivatePower(void *board, char *ball)
 }
 
 /* CountGroup(ball, colour, &lastNext, &lastPrev) -> size of the same-coloured run through ball.
- * Rainbow balls match any colour. */
+ * Rainbow balls match any colour; locked balls match nothing (they break the run). */
+static int matches(char *x, int color) { return !is_locked(x) && (B_I(x, 8) == color || is_rainbow(x)); }
 static int count_run(char *b, int color, char **outNext, char **outPrev)
 {
     char *x, *last = b, *first = b;
     int n = 1;
-    if (B_I(b, 8) != color && !is_rainbow(b)) return 0;
-    for (x = G_BallNext(b, 1); x && (B_I(x, 8) == color || is_rainbow(x)); x = G_BallNext(x, 1)) { last = x; n++; }
-    for (x = G_BallPrev(b, 1); x && (B_I(x, 8) == color || is_rainbow(x)); x = G_BallPrev(x, 1)) { first = x; n++; }
+    if (!matches(b, color)) {
+        if (outNext) *outNext = b;
+        if (outPrev) *outPrev = b;
+        return 0;
+    }
+    for (x = G_BallNext(b, 1); x && matches(x, color); x = G_BallNext(x, 1)) { last = x; n++; }
+    for (x = G_BallPrev(b, 1); x && matches(x, color); x = G_BallPrev(x, 1)) { first = x; n++; }
     if (outNext) *outNext = last;
     if (outPrev) *outPrev = first;
     return n;
@@ -1259,9 +1532,9 @@ static int __stdcall H_CountGroup(char *b, int color, char **outNext, char **out
         char *x, *n1 = 0, *p1 = 0, *n2 = 0, *p2 = 0;
         int c1 = -1, c2 = -1, k1 = 0, k2 = 0;
         for (x = G_BallNext(b, 1); x && is_rainbow(x); x = G_BallNext(x, 1)) ;
-        if (x) c1 = B_I(x, 8);
+        if (x && !is_locked(x)) c1 = B_I(x, 8);
         for (x = G_BallPrev(b, 1); x && is_rainbow(x); x = G_BallPrev(x, 1)) ;
-        if (x) c2 = B_I(x, 8);
+        if (x && !is_locked(x)) c2 = B_I(x, 8);
         if (c1 < 0 && c2 < 0) c1 = B_I(b, 8);
         if (c1 >= 0) k1 = count_run(b, c1, &n1, &p1);
         if (c2 >= 0 && c2 != c1) k2 = count_run(b, c2, &n2, &p2);
@@ -1278,26 +1551,65 @@ static void __thiscall H_BallDraw(char *ball, void *g)
 {
     int t = B_I(ball, 0x60);
     void *im;
-    if (t < PW_RAINBOW || t > PW_FROG) { G_BallDraw(ball, g); return; }
+    Xb *x = 0;
+    int frame = g_bboard ? B_I(g_bboard, 0xc4) : 0;
+    if (t < PW_RAINBOW || t > PW_LAST) { G_BallDraw(ball, g); return; }
     B_I(ball, 0x60) = 4;
     G_BallDraw(ball, g);
     B_I(ball, 0x60) = t;
     if (B_I(ball, 0x34)) return;           /* exploding */
-    im = img(t == PW_RAINBOW ? 0 : t == PW_SKULL ? 1 : 2);
+    if (t >= PW_BOMB) x = xb_find(ball, t);
+    switch (t) {
+    case PW_RAINBOW: im = img(0); break;
+    case PW_SKULL:   im = img(1); break;
+    case PW_FROG:    im = img(2); break;
+    case PW_BOMB:    im = img(4); break;
+    case PW_CHAM:    im = img(5); break;
+    case PW_TIME:    im = img(8); break;
+    default:         im = img(x && x->val <= 1 && cfg.lockHits > 1 ? 7 : 6); break;
+    }
     if (im) {
         int w = B_I(im, 4), h = B_I(im, 8);
         Rect src = { 0, 0, w, h };
         float rot = B_F(ball, 0x10);
-        if (t == PW_RAINBOW && g_bboard) rot += (float)(B_I(g_bboard, 0xc4) % 628) * 0.01f;
+        if (t == PW_RAINBOW) rot += (float)(frame % 628) * 0.01f;
+        if (t == PW_BOMB || t == PW_TIME) rot = 0;       /* fuse / arrow stay on top, number stays upright */
         G_DrawImageRotF(g, im, B_F(ball, 0x1c) - w / 2.0f, B_F(ball, 0x20) - h / 2.0f, (double)rot, &src);
     }
+    /* the chameleon flashes white during its last half second before changing */
+    if (t == PW_CHAM && x && x->val < 50 && (x->val / 8) % 2 == 0) {
+        G_SetColorize(g, 1);
+        set_color(g, 255, 255, 255, 150);
+        B_I(ball, 0x60) = 4;
+        G_BallDraw(ball, g);
+        B_I(ball, 0x60) = t;
+        G_SetColorize(g, 0);
+    }
+    if (t == PW_BOMB && FONT_MAIN10) {
+        int secs = x ? (x->val + 99) / 100 : cfg.bombTime / 100, cx = (int)B_F(ball, 0x1c), cy = (int)B_F(ball, 0x20), tw;
+        char s[8];
+        MStr ms;
+        wsprintfA(s, "%d", secs);
+        mstr(&ms, s);
+        tw = text_w(FONT_MAIN10, s);
+        G_SetFont(g, FONT_MAIN10);
+        cy = cy - font_asc(FONT_MAIN10) / 2 + font_asc(FONT_MAIN10) - 1;
+        set_color(g, 0, 0, 0, 255);
+        G_DrawString(g, &ms, cx - tw / 2 + 1, cy + 1);
+        if (secs <= 3 && (frame / 12) % 2) set_color(g, 255, 70, 50, 255);
+        else set_color(g, 255, 240, 200, 255);
+        G_DrawString(g, &ms, cx - tw / 2, cy);
+    }
 }
+
+static void modes_draw(char *board, void *g);
 
 static void __thiscall H_BoardDraw(void *board, void *g)
 {
     int i;
     G_BoardDraw(board, g);
     if (board != g_bboard) return;
+    modes_draw((char *)board, g);
     for (i = 0; i < NMINI; i++) {
         Mini *m = &g_mini[i];
         void *im = img(3);
@@ -1327,6 +1639,641 @@ static void __thiscall H_BoardDraw(void *board, void *g)
         set_color(g, 255, 230, 90, a);
         G_DrawString(g, &ms, (int)p->x - text_w(FONT_MAIN12, p->s) / 2, (int)p->y);
     }
+}
+
+/* ---------------------------------------------------------------- Quiz and Condition modes
+ * Adventure levels listed in zdballs.ini [Modes] play differently:
+ *  Quiz      every path gets a fixed chain ([Quiz S-L] Chain, Chain2..) that rolls to a stop point
+ *            and holds. The frog gets its balls from a fixed ammo list ([Quiz S-L] Ammo), shown in a
+ *            groove at the bottom of the board. Clear every ball to win; when the ammo is gone the
+ *            rest of the chain goes into the hole (a life is lost). No special balls.
+ *  Condition the gauge fills with one goal instead of the score: N balls of a colour, N special
+ *            balls or N coins ([Condition S-L] Goal, or made up from the level). When it is full
+ *            the game stops adding balls, as it does when the score target is reached. No skulls.
+ * The game's own fixed-count mode (Settings balls="N") makes the chain: Board::StartLevel resets
+ * each path with N pending balls and never adds more; the level is won when they are gone. */
+#define FONT_MONODIGIT (*(void **)0x548054)
+#define IMG_GAUGE      (*(void **)0x547e1c)
+#define G_GetImageById ((void *(__cdecl *)(int))0x42a010)
+#define G_GunReload    ((void (__thiscall *)(void *, int, int, int))0x409900)
+#define G_GunNeedsLoad ((int (__thiscall *)(void *))0x402070)
+#define G_GunPlace     ((Fn_v)0x4020e0)
+#define G_CurveReset   ((Fn_v)0x414550)
+#define G_GaugeUpdate  ((Fn_v)0x413ba0)
+#define QMAX 200
+#define QROLL 14.0f                   /* chain speed on the way to the stop point (fast) */
+#define QSLOW 320.0f                  /* slows down over the last stretch */
+#define QIDLE 150                     /* frames with no shots left and nothing happening before the chain goes in */
+
+enum { GOAL_COLOR, GOAL_SPECIAL, GOAL_COIN };
+static const char *g_colLetters = "BYRGPW";
+static const char *g_colNames[6] = { "blue", "yellow", "red", "green", "purple", "white" };
+
+static struct {
+    char *board, *level;
+    int mode, stage, lv;
+    /* quiz */
+    int nchain[8]; unsigned char chain[8][QMAX];
+    int nammo; unsigned char ammo[QMAX];
+    int stopPct, total, cleared, idx, anim, animCol, idle, lastBalls, lost, frozen[8];
+    /* condition */
+    int kind, color, target, count, coinBase;
+    /* restore after a loaded game */
+    int refilled, checked;
+    /* adventure Timeless: seconds on the clock (0 = not a Timeless level) */
+    int tlSecs;
+} q;
+
+static int col_index(char ch)
+{
+    int i;
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'z') ch -= 32;
+    for (i = 0; g_colLetters[i]; i++) if (g_colLetters[i] == ch) return i;
+    return -1;
+}
+
+static int parse_cols(const char *s, unsigned char *out, int max)
+{
+    int n = 0;
+    for (; *s && n < max; s++) { int c = col_index(*s); if (c >= 0) out[n++] = (unsigned char)c; }
+    return n;
+}
+
+/* "6-1, 8-3" contains stage-level? */
+static int in_list(const char *s, int stage, int lv)
+{
+    while (*s) {
+        int a = 0, b = 0;
+        while (*s && (*s < '0' || *s > '9')) s++;
+        while (*s >= '0' && *s <= '9') a = a * 10 + *s++ - '0';
+        if (*s != '-' && *s != '.') continue;
+        s++;
+        while (*s >= '0' && *s <= '9') b = b * 10 + *s++ - '0';
+        if (a == stage && b == lv) return 1;
+    }
+    return 0;
+}
+
+static char *lvl_settings(char *board, int ci) { char *l = B_P(board, 0xf8); return l ? l + 0xac + 0x7c * ci : 0; }
+
+static int round10(int v) { return v < 10 ? 10 : (v + 5) / 10 * 10; }
+
+/* one goal from what the level has: colours, score target, coin spots */
+static void cond_generate(char *board)
+{
+    char *set = lvl_settings(board, 0), *lvl = B_P(board, 0xf8);
+    int score = set ? B_I(set, 0x50) : 3000, ncol = set ? B_I(set, 0x38) : 5;
+    int coins = lvl && B_I(lvl, 0x9c), r = q.stage * 37 + q.lv * 11, pick;
+    if (ncol < 2) ncol = 2;
+    if (ncol > 6) ncol = 6;
+    if (score < 500) score = 500;
+    pick = r % (coins ? 4 : 3);                         /* colour twice as likely */
+    if (pick >= 2 && coins) pick = pick == 3 ? GOAL_COIN : GOAL_COLOR;
+    else if (pick == 2) pick = GOAL_COLOR;
+    q.kind = pick;
+    if (pick == GOAL_COLOR) {
+        q.color = r % ncol;
+        q.target = round10(score * 15 / (100 * ncol));  /* about the share of that colour in a normal clear */
+    } else if (pick == GOAL_SPECIAL) {
+        q.target = score / 600; if (q.target < 5) q.target = 5; if (q.target > 15) q.target = 15;
+    } else {
+        q.target = score / 1500; if (q.target < 3) q.target = 3; if (q.target > 6) q.target = 6;
+    }
+}
+
+static void cond_config(char *board)
+{
+    const char *f = ".\\zdballs.ini";
+    char sec[32], s[64], *p;
+    wsprintfA(sec, "Condition %d-%d", q.stage, q.lv);
+    GetPrivateProfileStringA(sec, "Goal", "auto", s, sizeof s, f);
+    for (p = s; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    if (!memcmp_(s, "color:", 6) || !memcmp_(s, "colour:", 7)) {
+        p = s + (s[5] == ':' ? 6 : 7);                  /* "color:" ':' at 5, "colour:" at 6 */
+        q.kind = GOAL_COLOR; q.color = col_index(*p);
+        if (q.color < 0) q.color = 0;
+        while (*p && *p != ':') p++;
+        q.target = *p ? atoi_(p + 1) : 100;
+    } else if (!memcmp_(s, "special:", 8)) { q.kind = GOAL_SPECIAL; q.target = atoi_(s + 8); }
+    else if (!memcmp_(s, "coin:", 5)) { q.kind = GOAL_COIN; q.target = atoi_(s + 5); }
+    else cond_generate(board);
+    if (q.target < 1) q.target = 1;
+    zlog(q.kind == GOAL_COLOR ? "condition: goal colour %d balls" : q.kind == GOAL_SPECIAL ? "condition: goal %d special balls" : "condition: goal %d coins",
+         q.target, 0);
+}
+
+static void quiz_config(void)
+{
+    const char *f = ".\\zdballs.ini";
+    char sec[32], key[16], s[QMAX + 64];
+    int i;
+    wsprintfA(sec, "Quiz %d-%d", q.stage, q.lv);
+    for (i = 0; i < 8; i++) {
+        if (i) wsprintfA(key, "Chain%d", i + 1); else scpy(key, "Chain", sizeof key);
+        GetPrivateProfileStringA(sec, key, "", s, sizeof s, f);
+        q.nchain[i] = parse_cols(s, q.chain[i], QMAX);
+    }
+    GetPrivateProfileStringA(sec, "Ammo", "", s, sizeof s, f);
+    q.nammo = parse_cols(s, q.ammo, QMAX);
+    q.stopPct = GetPrivateProfileIntA(sec, "Stop", 62, f);
+    if (q.stopPct < 10) q.stopPct = 10;
+    if (q.stopPct > 90) q.stopPct = 90;
+    zlog("quiz: chain %d balls, ammo %d", q.nchain[0], q.nammo);
+}
+
+/* Quiz paths: a fixed number of balls and no power-ups */
+static void quiz_fix_settings(char *board, int ci)
+{
+    char *set = lvl_settings(board, ci);
+    if (!set || q.nchain[ci] <= 0) return;
+    B_I(set, 0x2c) = q.nchain[ci];
+    B_I(set, 0x64) = B_I(set, 0x68) = B_I(set, 0x6c) = B_I(set, 0x70) = 0x3fffffff;
+}
+
+static void zdq_path(char *out) { wsprintfA(out, "userdata/adv%d.sav.zdq", user_id()); }
+
+/* a game loaded from a save: pick the counters up again */
+static void zdq_restore(char *board)
+{
+    char p[MAX_PATH];
+    int m[8], i;
+    zdq_path(p);
+    if (read_file(p, (unsigned char *)m, sizeof m) < (int)sizeof m || m[0] != 0x3151445a) return;
+    if (m[1] != q.stage || m[2] != q.lv || m[3] != q.mode) return;
+    q.idx = m[4]; q.cleared = m[5]; q.count = m[6];
+    for (i = 0; i < 8; i++) q.frozen[i] = (m[7] >> i) & 1;
+    if (q.kind == GOAL_COIN) q.coinBase = B_I(board, 0x1b8) - q.count;
+    if (q.idx > q.nammo) q.idx = q.nammo;
+    zlog("modes: restored from save, ammo used %d, goal count %d", q.idx, q.count);
+}
+
+static void modes_save(char *board, const char *path)
+{
+    char p[MAX_PATH];
+    int m[8], i;
+    HANDLE h; DWORD n;
+    (void)path;
+    if (board != q.board || !q.mode) return;
+    m[0] = 0x3151445a; m[1] = q.stage; m[2] = q.lv; m[3] = q.mode;
+    m[4] = q.idx; m[5] = q.cleared; m[6] = q.count; m[7] = 0;
+    for (i = 0; i < 8; i++) if (q.frozen[i]) m[7] |= 1 << i;
+    zdq_path(p);
+    h = CreateFileA(p, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    if (h != INVALID_HANDLE_VALUE) { WriteFile(h, m, sizeof m, &n, 0); CloseHandle(h); }
+}
+
+static void mode_setup(char *board, char *lvl, int fresh)
+{
+    const char *f = ".\\zdballs.ini";
+    char s[256];
+    int i;
+    memset(&q, 0, sizeof q);
+    q.board = board; q.level = lvl;
+    if (!lvl || *(unsigned char *)(APP + 0x664) || board[0x15b]) return;     /* adventure only */
+    q.stage = B_I(lvl, 0xa4) + 1; q.lv = B_I(lvl, 0xa8) + 1;
+    GetPrivateProfileStringA("Modes", "Quiz", "", s, sizeof s, f);
+    if (in_list(s, q.stage, q.lv)) q.mode = MODE_QUIZ;
+    GetPrivateProfileStringA("Modes", "Condition", "", s, sizeof s, f);
+    if (!q.mode && in_list(s, q.stage, q.lv)) q.mode = MODE_COND;
+    GetPrivateProfileStringA("Modes", "Timeless", "", s, sizeof s, f);
+    if (in_list(s, q.stage, q.lv)) {
+        char sec[32];
+        wsprintfA(sec, "Timeless %d-%d", q.stage, q.lv);
+        q.tlSecs = GetPrivateProfileIntA(sec, "Seconds", GetPrivateProfileIntA("Timeless", "Seconds", 120, f), f);
+        if (q.tlSecs < 1) q.tlSecs = 1;
+        zlog("modes: level %d-%d timeless", q.stage * 100 + q.lv, q.tlSecs);
+    }
+    if (!q.mode) return;
+    if (q.mode == MODE_QUIZ) {
+        quiz_config();
+        for (i = 0; i < 8; i++) q.total += q.nchain[i];
+        if (!q.total || !q.nammo) { zlog("quiz: no chain or ammo for this level, mode off", 0, 0); q.mode = 0; return; }
+    } else cond_config(board);
+    q.coinBase = B_I(board, 0x1b8);
+    zlog("modes: level %d-%d", q.stage, q.lv);
+    zlog(q.mode == MODE_QUIZ ? "modes: quiz (%d)" : "modes: condition (%d)", q.mode, 0);
+    if (!fresh) {                                          /* not started by StartLevel: a loaded game */
+        for (i = 0; i < ncurves(board) && i < 8; i++) if (q.mode == MODE_QUIZ) quiz_fix_settings(board, i);
+        zdq_restore(board);
+        q.checked = 1;
+    }
+}
+
+static int adv_timeless(char *board)
+{
+    mode_of(board);
+    return board && board == q.board ? q.tlSecs : 0;
+}
+
+static int mode_of(char *board)
+{
+    char *lvl;
+    if (!board) return 0;
+    lvl = board_level(board);
+    if (board != q.board || lvl != q.level) mode_setup(board, lvl, 0);
+    return q.mode;
+}
+
+/* ---- instructions for the new modes and balls: the game's HelpScreen (App::ShowHelp 0x43c4d0,
+ * kept at app +0x5f4, OK -> App::HelpClosed 0x4403e0 which unpauses the board) with our picture.
+ * zdballs.ini [Help] Quiz / Condition / Timeless / Balls1 / Balls2 / Balls3 = adventure levels it
+ * comes before. It shows when the level before is over (after "complete" and the fireworks,
+ * before the next map loads: hook on the transition step 0x429300, reached by the jmp at
+ * 0x429421), or at StartLevel when a game starts on that level (not on a retry, not on a loaded
+ * game). While it is ours, HelpScreen::Draw (vtable 0x50144c slot 16) draws the picture and our
+ * checkbox label, the animated panels (HelpBack 0x501374, HelpWidget1/2/3 0x501934/0x5011fc/
+ * 0x5012bc) are not drawn. The checkbox (+0x70, checked = +0x60) is "Don't show this again": on
+ * RemovedFromManager (slot 2, 0x4346a0, which writes it to the profile's "help at startup" flag
+ * +0x38) we keep its state in userdata/zdhelp.ini and give the game back the profile's value. */
+static void *img_named(const char *name);
+#define G_ShowHelp ((void (__thiscall *)(void *))0x43c4d0)
+#define G_DrawImage ((void (__thiscall *)(void *, void *, int, int))0x44d470)
+#define G_DrawCheckLabel ((void (__cdecl *)(void *, MStr *, void *))0x42a4d0)
+#define FONT_CHECK (*(void **)0x547ef8)
+#define NHELP 6
+static const char *g_helpKey[NHELP] = { "Quiz", "Condition", "Timeless", "Balls1", "Balls2", "Balls3" };
+static const char *g_helpPic[NHELP] = { "images/zdx_helpquiz", "images/zdx_helpcond", "images/zdx_helptime",
+                                        "images/zdx_helpballs1", "images/zdx_helpballs2", "images/zdx_helpballs3" };
+static const char g_hideFile[] = ".\\userdata\\zdhelp.ini";
+static int g_helpPending;                 /* help number + 1 */
+static char *g_helpScr;                   /* the HelpScreen showing our picture */
+static int g_helpCur;                     /* its help number */
+static void *g_helpImg;
+static int g_helpLast = -1;               /* stage*100+level of the last level a help was looked up for */
+
+/* help for stage-level (number + 1), 0 if none or the player turned it off */
+static int help_find(int st, int lv)
+{
+    char s[256];
+    int i;
+    for (i = 0; i < NHELP; i++) {
+        GetPrivateProfileStringA("Help", g_helpKey[i], "", s, sizeof s, ".\\zdballs.ini");
+        if (!in_list(s, st, lv)) continue;
+        if (GetPrivateProfileIntA("Hidden", g_helpKey[i], 0, g_hideFile)) return 0;
+        return i + 1;
+    }
+    return 0;
+}
+
+static int adventure(char *board) { return !*(unsigned char *)(APP + 0x664) && !board[0x15b]; }
+
+static void help_level_start(char *board)
+{
+    char *lvl = board_level(board);
+    int st, lv, id;
+    if (!lvl || !adventure(board)) return;
+    st = B_I(lvl, 0xa4) + 1; lv = B_I(lvl, 0xa8) + 1; id = st * 100 + lv;
+    if (id == g_helpLast) return;                                      /* the same level again, or shown before it */
+    g_helpLast = id;
+    g_helpPending = help_find(st, lv);
+    if (g_helpPending) zlog("help: level %d-%d starts with help %d", id, g_helpPending);
+}
+
+static int help_show(char *board, int k)
+{
+    char *app = APP, *scr, *cb;
+    if (!app || B_P(app, 0x5f4) || board[0x158] || B_P(app, 0x5e4) != board) return 0;
+    g_helpImg = img_named(g_helpPic[k - 1]);
+    if (!g_helpImg) { zlog("help: picture %d missing", k, 0); return 1; }
+    G_ShowHelp(app);
+    scr = B_P(app, 0x5f4);
+    if (!scr) return 1;
+    g_helpScr = scr; g_helpCur = k;
+    cb = B_P(scr, 0x70);
+    if (cb) cb[0x60] = 0;                                              /* "don't show again" starts off */
+    return 1;
+}
+
+static void help_update(char *board)
+{
+    if (g_helpPending && help_show(board, g_helpPending)) g_helpPending = 0;
+}
+
+/* the level is over and its fireworks are done: show the next level's help before it loads */
+static void __thiscall H_TransDone(char *t)
+{
+    char *board = B_P(t, 4), *next;
+    if (board && B_I(t, 0x44) >= B_I(t, 0x40) && adventure(board)) {
+        if (APP && B_P(APP, 0x5f4)) return;                            /* a help screen is up: wait */
+        next = B_P(board, 0xfc);
+        if (next) {
+            int st = B_I(next, 0xa4) + 1, lv = B_I(next, 0xa8) + 1, id = st * 100 + lv, k;
+            if (id != g_helpLast) {
+                g_helpLast = id;
+                k = help_find(st, lv);
+                if (k && help_show(board, k)) { zlog("help: help %d before level %d", k, id); return; }
+            }
+        }
+    }
+    ((Fn_v)0x429300)(t);
+}
+
+static int help_ours(void) { return g_helpScr && APP && B_P(APP, 0x5f4) == g_helpScr; }
+
+typedef void (__thiscall *DrawFn)(void *, void *);
+static void __thiscall H_HelpDraw(char *w, void *g)
+{
+    if (w == g_helpScr && help_ours()) {
+        char *cb = B_P(w, 0x70);
+        G_DrawImage(g, g_helpImg, 0, 0);
+        if (cb && FONT_CHECK) {                                        /* label like the stock one */
+            MStr m;
+            mstr(&m, "Don't show this again.");
+            G_SetFont(g, FONT_CHECK);
+            set_color(g, 255, 255, 0, 255);
+            G_DrawCheckLabel(g, &m, cb);
+        }
+        return;
+    }
+    if (w == g_helpScr) g_helpScr = 0;
+    ((DrawFn)0x437c80)(w, g);
+}
+static void __thiscall H_HelpBackDraw(char *w, void *g) { if (!help_ours()) ((DrawFn)0x434440)(w, g); }
+static void __thiscall H_HelpW1Draw(char *w, void *g) { if (!help_ours()) ((DrawFn)0x437210)(w, g); }
+static void __thiscall H_HelpW2Draw(char *w, void *g) { if (!help_ours()) ((DrawFn)0x437580)(w, g); }
+static void __thiscall H_HelpW3Draw(char *w, void *g) { if (!help_ours()) ((DrawFn)0x437780)(w, g); }
+
+static void __thiscall H_HelpRemoved(char *w, void *wm)
+{
+    char *cb = B_P(w, 0x70);
+    if (w == g_helpScr && cb && g_helpCur >= 1 && g_helpCur <= NHELP) {
+        if (cb[0x60]) {
+            WritePrivateProfileStringA("Hidden", g_helpKey[g_helpCur - 1], "1", g_hideFile);
+            zlog("help: help %d turned off", g_helpCur, 0);
+        }
+        cb[0x60] = !*(unsigned char *)(B_P(APP, 0x614) + 0x38);       /* the profile flag stays as it was */
+        g_helpScr = 0;
+    }
+    ((void (__thiscall *)(void *, void *))0x4346a0)(w, wm);
+}
+
+/* Board::StartLevel resets each path (call at 0x41a7d5) */
+static void __thiscall H_CurveReset(char *curve)
+{
+    char *board = B_P(curve, 8);
+    int ci = B_I(curve, 0x1c);
+    if (ci == 0) { mode_setup(board, board_level(board), 1); help_level_start(board); }
+    if (q.mode == MODE_QUIZ && board == q.board && ci >= 0 && ci < 8) {
+        int k = 0;
+        quiz_fix_settings(board, ci);
+        G_CurveReset(curve);
+        q.frozen[ci] = 0;
+        /* pending balls in the order they will roll in: the first one leads the chain */
+        if (B_P(curve, 0x3c)) {
+            char **head = (char **)B_P(curve, 0x3c), **n;
+            for (n = (char **)head[0]; n && n != head && k < q.nchain[ci]; n = (char **)n[0], k++) {
+                char *b = n[2];
+                B_I(b, 8) = q.chain[ci][k];
+                B_I(b, 0x60) = 4; B_I(b, 0x64) = 4;           /* no power, none pending */
+            }
+        }
+        return;
+    }
+    G_CurveReset(curve);
+}
+
+/* ---- quiz: chain speed */
+static int quiz_speed(char *curve, float *v)
+{
+    char *board = B_P(curve, 8), *f;
+    int ci = B_I(curve, 0x1c);
+    float stop, head;
+    if (mode_of(board) != MODE_QUIZ || ci < 0 || ci >= 8 || q.nchain[ci] <= 0) return 0;
+    if (B_I(board, 0xc8) == 0) { *v = 0; return 1; }      /* level intro: wait */
+    if (B_I(board, 0xc8) != 1) return 0;                   /* life lost / level over: the game's own moves */
+    if (q.frozen[ci]) { *v = 0; return 1; }
+    stop = wp_count(curve) * q.stopPct / 100.0f;
+    f = front_ball(curve);
+    head = f ? B_F(f, 0xc) : 0;
+    *v = QROLL;
+    if (head > stop - QSLOW) { *v = QROLL * (stop - head) / QSLOW; if (*v < 0.3f) *v = 0.3f; }
+    if (head >= stop) {
+        if (B_I(curve, 0x40) == 0) { q.frozen[ci] = 1; *v = 0; zlog("quiz: path %d stopped", ci, 0); }
+        else *v = 0.6f;                                    /* still rolling in: keep pushing */
+    }
+    return 1;
+}
+
+/* ---- quiz: the frog's balls come from the ammo list */
+static int quiz_gun(void *gun) { return q.mode == MODE_QUIZ && q.board && gun == B_P(q.board, 0x268); }
+
+static void __thiscall H_GunReload(char *gun, int color, int anim, int power)
+{
+    if (!quiz_gun(gun)) { G_GunReload(gun, color, anim, power); return; }
+    q.refilled = 1;
+    if (q.idx < q.nammo) {
+        if (q.idx >= 2) { q.anim = 1; q.animCol = q.ammo[q.idx]; }
+        G_GunReload(gun, q.ammo[q.idx++], anim, 4);
+        return;
+    }
+    /* out of ammo: the spare ball moves up into the mouth, nothing new on its back */
+    if (B_P(gun, 0x30) && !B_P(gun, 0x2c)) {
+        B_P(gun, 0x2c) = B_P(gun, 0x30);
+        B_P(gun, 0x30) = 0;
+        B_F(gun, 0x38) = 0;
+        if (anim & 0xff) B_I(gun, 0x34) = 2;
+        else { B_F(gun, 0x38) = 1.0f; B_I(gun, 0x34) = 0; }
+        G_GunPlace(gun);
+    }
+}
+
+/* Board::UpdateGun asks "does the gun need a ball?" until it doesn't: with no ammo left only a
+ * spare ball that can move up counts */
+static int __thiscall H_GunNeedsLoad(char *gun)
+{
+    if (quiz_gun(gun) && q.idx >= q.nammo) return !B_P(gun, 0x2c) && B_P(gun, 0x30);
+    return G_GunNeedsLoad(gun) & 0xff;
+}
+
+/* Board::UpdateGun recolours the spare ball when its colour is gone from the board: not in Quiz */
+static void __thiscall H_GunSetNext(char *gun, int color)
+{
+    if (quiz_gun(gun)) return;
+    ((Fn_i)0x402010)(gun, color);
+}
+
+/* ---- counting */
+static void modes_count_explode(char *curve, char *ball)
+{
+    char *board = B_P(curve, 8);
+    if (board != q.board || !q.mode || B_I(ball, 0x34)) return;
+    if (q.mode == MODE_QUIZ) q.cleared++;
+    else if (q.kind == GOAL_COLOR && B_I(ball, 8) == q.color && q.count < q.target) q.count++;
+    else if (q.kind == GOAL_SPECIAL && B_I(ball, 0x60) != 4 && q.count < q.target) q.count++;
+}
+
+/* Curve explode-ball 0x417540, called by the bomb power pass (0x4148aa) and once per ball of a
+ * matched group (0x41b1b7) */
+static void __thiscall H_CurveExplodeCount(char *curve, char *ball)
+{
+    modes_count_explode(curve, ball);
+    G_CurveExplode(curve, ball);
+}
+
+extern int g_clockShift;
+
+/* Board gauge update (call at 0x421a6e): the gauge shows the goal instead of the score */
+static void __thiscall H_GaugeUpdate(char *board)
+{
+    int m = mode_of(board), keep = B_I(board, 0x134);
+    g_clockShift = m == MODE_COND ? 44 : 0;
+    if (m == MODE_COND && B_I(board, 0xb8) >= keep) B_I(board, 0x134) = B_I(board, 0xb8) + 1;   /* coins keep coming */
+    G_GaugeUpdate(board);
+    B_I(board, 0x134) = keep;
+    if (m == MODE_QUIZ) B_I(board, 0x140) = q.total ? (q.cleared >= q.total ? 256 : q.cleared * 256 / q.total) : 0;
+    else if (m == MODE_COND) {
+        if (q.kind == GOAL_COIN) { q.count = B_I(board, 0x1b8) - q.coinBase; if (q.count > q.target) q.count = q.target; if (q.count < 0) q.count = 0; }
+        B_I(board, 0x140) = q.count >= q.target ? 256 : q.count * 256 / q.target;
+    }
+}
+
+/* "score reached the target?" at 0x421ae5: Quiz never, Condition when the goal is met */
+int __cdecl modes_score_check(char *board)
+{
+    int m = mode_of(board);
+    if (m == MODE_QUIZ) return (int)0x80000000;
+    if (m == MODE_COND) return q.count >= q.target ? 0x7fffffff : (int)0x80000000;
+    return B_I(board, 0xb8);
+}
+__attribute__((naked)) static void H_ScoreStub(void)
+{
+    __asm__(
+        "pushl %ecx\n"
+        "pushl %edx\n"
+        "pushl %esi\n"
+        "call _modes_score_check\n"
+        "addl $4, %esp\n"
+        "popl %edx\n"
+        "popl %ecx\n"
+        "ret\n");
+}
+
+static void modes_update(char *board)
+{
+    int i, balls = 0;
+    char *gun;
+    if (mode_of(board) != MODE_QUIZ || B_I(board, 0xc8) != 1) return;
+    gun = B_P(board, 0x268);
+    if (!q.checked) {                                      /* StartLevel ran but the gun was never filled: a loaded game */
+        q.checked = 1;
+        if (!q.refilled && gun && B_P(gun, 0x2c)) zdq_restore(board);
+    }
+    if (q.anim > 0 && ++q.anim > 18) q.anim = 0;
+    /* out of ammo, nothing in flight, nothing moving: the rest of the chain goes into the hole */
+    if (q.lost || q.idx < q.nammo || !gun || B_P(gun, 0x2c) || B_P(gun, 0x30) || B_I(board, 0x264)) { q.idle = 0; return; }
+    for (i = 0; i < ncurves(board); i++) { char *c = curve_at(board, i); if (c) balls += B_I(c, 0x34); }
+    if (!balls) return;
+    if (balls != q.lastBalls) { q.lastBalls = balls; q.idle = 0; return; }
+    if (++q.idle > QIDLE) {
+        q.lost = 1;
+        zlog("quiz: out of balls with %d left", balls, 0);
+        G_BoardLose(board);
+    }
+}
+
+/* ---- drawing */
+/* groove at 1/3 size (images/zdx_quizgroove 113x16, drawn at 3x and scaled down by make_modes.py) */
+#define QGW 113
+#define QGH 16
+#define QGX (320 - QGW / 2)           /* top left on screen */
+#define QGY0 (463 - QGH / 2)
+#define QGY (QGY0 + 8.0f)             /* centre line */
+#define QHOLE_X (QGX + 24 / 3.0f)
+#define QSLOT0 (QGX + 56 / 3.0f)
+#define QSP (32 / 3.0f)               /* ball spacing */
+#define QB 11                         /* small ball size (images/zdx_qballs: 6 colours x 16 roll frames) */
+#define QNSLOT 9
+
+static void *img_named(const char *name)
+{
+    MStr p; mstr(&p, name);
+    return G_GetImage(APP, &p);
+}
+
+static void draw_small_ball(void *g, void *sheet, int col, float cx, float cy, int alpha, int shade)
+{
+    Rect src;
+    int frame = ((int)(cx * 1.5f)) % 16;                   /* turns as it rolls */
+    if (!sheet || col < 0 || col > 5) return;
+    if (frame < 0) frame += 16;
+    src.x = col * QB; src.y = frame * QB; src.w = QB; src.h = QB;
+    if (alpha < 255 || shade < 255) { G_SetColorize(g, 1); set_color(g, shade, shade, shade, alpha); }
+    G_DrawImageSrc(g, sheet, (int)(cx - QB / 2.0f + 0.5f), (int)(cy - QB / 2.0f + 0.5f), &src);
+    G_SetColorize(g, 0);
+}
+
+static void quiz_draw(char *board, void *g)
+{
+    static void *groove, *balls;
+    static int tried;
+    int i, n;
+    float s = 0;
+    if (B_I(board, 0xc8) != 1) return;                     /* shown once the level intro is over */
+    if (!tried) { tried = 1; groove = img_named("images/zdx_quizgroove"); balls = img_named("images/zdx_qballs"); }
+    if (groove) { Rect r = { 0, 0, B_I(groove, 4), B_I(groove, 8) }; G_DrawImageSrc(g, groove, QGX, QGY0, &r); }
+    if (q.anim > 0) { float x = q.anim / 18.0f; s = x * x * (3 - 2 * x); }
+    n = q.nammo - q.idx;
+    for (i = 0; i < n && i < QNSLOT; i++) {
+        float x = QSLOT0 + QSP * i + (q.anim > 0 ? QSP * (1 - s) : 0);
+        int a = (q.anim > 0 && i == QNSLOT - 1) ? (int)(255 * s) : 255;   /* the next one fades in at the end */
+        draw_small_ball(g, balls, q.ammo[q.idx + i], x, QGY, a, 255);
+    }
+    if (q.anim > 0) {                                     /* the ball that just left rolls into the hole */
+        float x = QSLOT0 - QSP * s;
+        int a = (int)(255 * (1 - s)), sh = (int)(255 - 180 * s);
+        if (a > 8) draw_small_ball(g, balls, q.animCol, x, QGY + s, a, sh);
+    }
+}
+
+/* goal icon at the left end of the gauge, then how many are still needed, drawn like the HUD
+ * clock (cave 0x4fde00): font 0x547f10, black outline in 8 directions, white, baseline y 17 */
+#define FONT_CLOCK (*(void **)0x547f10)
+static void cond_draw(void *g)
+{
+    static const signed char ol[8][2] = { {-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,1},{-1,1},{1,-1} };
+    static void *icons;
+    static int tried;
+    void *gi = IMG_GAUGE, *f = FONT_CLOCK;
+    int gx = 373, gy = 2, gh = gi ? B_I(gi, 8) : 18, cw = 22, i, x, left = q.target - q.count;
+    char a[12];
+    MStr m;
+    if (!tried) { tried = 1; icons = img_named("images/zdx_goalicons"); }
+    if (icons) {                                          /* 8 cells: 6 colours, special, coin */
+        int ch = B_I(icons, 8), cell = q.kind == GOAL_COLOR ? q.color : q.kind == GOAL_SPECIAL ? 6 : 7;
+        Rect r;
+        cw = B_I(icons, 4) / 8;
+        r.x = cell * cw; r.y = 0; r.w = cw; r.h = ch;
+        G_DrawImageSrc(g, icons, gx - cw / 2 + 2, gy + gh / 2 - ch / 2 + 1, &r);
+    }
+    if (!f) return;
+    if (left < 0) left = 0;
+    wsprintfA(a, "%d", left);
+    mstr(&m, a);
+    x = gx + cw / 2 + 5;                                   /* right after the icon; the clock sits in the right half */
+    G_SetFont(g, f);
+    set_color(g, 0, 0, 0, 255);
+    for (i = 0; i < 8; i++) G_DrawString(g, &m, x + ol[i][0], 17 + ol[i][1]);
+    set_color(g, 255, 255, 255, 255);
+    G_DrawString(g, &m, x, 17);
+}
+
+/* the HUD clock (cave at 0x4fde00) is centred in the gauge; in Condition it moves right, out of
+ * the way of the goal: "add ecx, 0x175" at 0x4fde2d -> call this */
+int g_clockShift;
+__attribute__((naked)) static void H_ClockX(void)
+{
+    __asm__(
+        "addl $0x175, %ecx\n"
+        "addl _g_clockShift, %ecx\n"
+        "ret\n");
+}
+
+static void modes_draw(char *board, void *g)
+{
+    int m = mode_of(board);
+    if (m == MODE_QUIZ) quiz_draw(board, g);
+    else if (m == MODE_COND) cond_draw(g);
 }
 
 static void patch(void *addr, const void *bytes, int n)
@@ -1379,7 +2326,49 @@ static void install(void)
         put_rel(0xE9, 0x405730, (void *)H_CountGroup, 0);       /* CountGroup -> rainbow aware */
         put_rel(0xE8, 0x4175e8, (void *)H_ActivatePower, 0);    /* power ball exploded */
         zlog("balls: hooks installed", 0, 0);
+        if (expect(0x41cb58, "\xe8", 1) && 0x41cb58 + 5 + *(int *)0x41cb59 == 0x414a90 &&
+            expect(0x41ba05, "\xe8", 1) && 0x41ba05 + 5 + *(int *)0x41ba06 == 0x41b0f0) {
+            put_rel(0xE8, 0x41cb58, (void *)H_CurveAdvance, 0); /* chain moves: bomb speed-up */
+            put_rel(0xE8, 0x41ba05, (void *)H_CheckSetShot, 0); /* shot ball landed: lock hits */
+            zlog("balls: bomb/lock hooks installed", 0, 0);
+        } else zlog("balls: bomb/lock code not as expected", 0, 0);
+        /* Quiz / Condition modes */
+#define CALLS(at, to) (expect(at, "\xe8", 1) && (at) + 5 + *(int *)((at) + 1) == (to))
+        if (CALLS(0x41a7d5, 0x414550) && CALLS(0x40a288, 0x409900) && CALLS(0x40a1fb, 0x402070) &&
+            CALLS(0x40a293, 0x402070) && CALLS(0x40a1f0, 0x402010) && CALLS(0x4148aa, 0x417540) &&
+            CALLS(0x421a6e, 0x413ba0) && expect(0x421ae5, "\x8b\x86\xb8\x00\x00\x00\x3b\x86\x34\x01\x00\x00", 12)) {
+            put_rel(0xE8, 0x41a7d5, (void *)H_CurveReset, 0);        /* StartLevel: path reset */
+            put_rel(0xE8, 0x40a288, (void *)H_GunReload, 0);         /* UpdateGun: load a ball */
+            put_rel(0xE8, 0x40a1fb, (void *)H_GunNeedsLoad, 0);
+            put_rel(0xE8, 0x40a293, (void *)H_GunNeedsLoad, 0);
+            put_rel(0xE8, 0x40a1f0, (void *)H_GunSetNext, 0);        /* UpdateGun: recolour spare */
+            put_rel(0xE8, 0x4148aa, (void *)H_CurveExplodeCount, 0); /* explosion pass (bomb power) */
+            if (CALLS(0x41b1b7, 0x417540))                          /* match of 3+: each ball of the group */
+                put_rel(0xE8, 0x41b1b7, (void *)H_CurveExplodeCount, 0);
+            put_rel(0xE8, 0x421a6e, (void *)H_GaugeUpdate, 0);       /* gauge */
+            put_rel(0xE8, 0x421ae5, (void *)H_ScoreStub, 1);         /* mov eax,[esi+0xb8] -> call stub */
+            zlog("modes: hooks installed", 0, 0);
+            if (expect(0x4fde2d, "\x81\xc1\x75\x01\x00\x00", 6))
+                put_rel(0xE8, 0x4fde2d, (void *)H_ClockX, 1);        /* HUD clock x: right half in Condition */
+        } else zlog("modes: code not as expected, quiz/condition off", 0, 0);
     } else zlog("balls: code not as expected, special balls off", 0, 0);
+    /* mode instructions on the game's HelpScreen */
+    if (*(unsigned *)(0x50144c + 64) == 0x437c80 && *(unsigned *)(0x501374 + 64) == 0x434440 &&
+        *(unsigned *)(0x501934 + 64) == 0x437210 && *(unsigned *)(0x5011fc + 64) == 0x437580 &&
+        *(unsigned *)(0x5012bc + 64) == 0x437780 && expect(0x43c4d0, "\x55\x8b\xec", 3)) {
+        void *a = (void *)H_HelpDraw, *b = (void *)H_HelpBackDraw, *c = (void *)H_HelpW1Draw,
+             *d = (void *)H_HelpW2Draw, *e = (void *)H_HelpW3Draw;
+        patch((void *)(0x50144c + 64), &a, 4);
+        patch((void *)(0x501374 + 64), &b, 4);
+        patch((void *)(0x501934 + 64), &c, 4);
+        patch((void *)(0x5011fc + 64), &d, 4);
+        patch((void *)(0x5012bc + 64), &e, 4);
+        if (*(unsigned *)(0x50144c + 8) == 0x4346a0) { void *r = (void *)H_HelpRemoved; patch((void *)(0x50144c + 8), &r, 4); }
+        else zlog("help: RemovedFromManager not as expected", 0, 0);
+        if (expect(0x429421, "\xe9", 1) && 0x429421 + 5 + *(int *)0x429422 == 0x429300)
+            put_rel(0xE9, 0x429421, (void *)H_TransDone, 0);          /* next level: help before it loads */
+        else zlog("help: level transition not as expected", 0, 0);
+    } else zlog("help: code not as expected, mode instructions off", 0, 0);
     /* Timeless mode */
     if (*(unsigned *)0x502b08 == 0x43bfd0 && *(unsigned *)0x502b0c == 0x435250 && *(unsigned *)0x502b38 == 0x435170 &&
         *(unsigned *)0x502af4 == 0x43bf10 && expect(0x4fde90, "\x8a\x87\x5b\x01\x00\x00", 6) &&
